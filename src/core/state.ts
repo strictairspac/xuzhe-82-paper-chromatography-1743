@@ -1,12 +1,31 @@
 import { fields, seedRecords } from '../domain/records'
 import { controls } from '../domain/controls'
+import {
+  collectReviewReturn,
+  createBlindSession,
+  issueReviewBatch,
+  saveInitialScores,
+  unblindSession,
+} from '../domain/blind'
 import { readState, writeState } from './storage'
 import { evaluate } from '../domain/analysis'
 import { validateFields } from './validation'
+import type { CollectBlindInput } from '../domain/blind'
 import type { Item, Parameters, Role, Snapshot, State } from './types'
 
+function normalizeState(raw: State | undefined): State {
+  if (!raw) {
+    return { items: structuredClone(seedRecords), runs: [], handoffs: [], role: 'operator', blind: createBlindSession() }
+  }
+  // 兼容旧版本地状态：缺少盲评会话或结构不完整时补装初始演练。
+  const blind = raw.blind && Array.isArray(raw.blind.slips) && Array.isArray(raw.blind.papers) && Array.isArray(raw.blind.returns)
+    ? raw.blind
+    : createBlindSession()
+  return { ...raw, blind }
+}
+
 export function createWorkspace() {
-  let current: State = readState() ?? { items: structuredClone(seedRecords), runs: [], handoffs: [], role: 'operator' }
+  let current: State = normalizeState(readState())
   const observers = new Set<() => void>()
 
   function commit(next: State) {
@@ -65,6 +84,34 @@ export function createWorkspace() {
       if (current.handoffs.some(handoff => handoff.runId === runId)) return '这份记录已签发。'
       const handoffs = [{ runId, at: new Date().toISOString(), note: note.trim() }, ...current.handoffs]
       return commit({ ...current, handoffs })
+    },
+    saveBlindInitial(drafts: Record<string, string | number>) {
+      if (current.role === 'reader') return '访客身份仅可查看盲评交接，请切换到录入员。'
+      const result = saveInitialScores(current.blind, drafts)
+      if (result.error || !result.session) return result.error ?? '初评分保存失败。'
+      return commit({ ...current, blind: result.session })
+    },
+    issueBlind(note: string) {
+      if (current.role === 'reader') return '访客身份仅可查看盲评交接，请切换到录入员。'
+      const result = issueReviewBatch(current.blind, note)
+      if (result.error || !result.session) return result.error ?? '发卷失败。'
+      return commit({ ...current, blind: result.session })
+    },
+    collectBlindReturn(input: CollectBlindInput) {
+      if (current.role === 'reader') return '访客身份仅可查看盲评交接，请切换到录入员。'
+      const result = collectReviewReturn(current.blind, input)
+      if (result.session) commit({ ...current, blind: result.session })
+      return result.error ?? ''
+    },
+    unblindBlind() {
+      if (current.role === 'reader') return '访客身份仅可查看盲评交接，请切换到录入员。'
+      const result = unblindSession(current.blind)
+      if (result.error || !result.session) return result.error ?? '揭盲失败。'
+      return commit({ ...current, blind: result.session })
+    },
+    resetBlind() {
+      if (current.role === 'reader') return '访客身份仅可查看盲评交接，请切换到录入员。'
+      return commit({ ...current, blind: createBlindSession() })
     },
   }
 }
